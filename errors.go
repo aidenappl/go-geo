@@ -70,7 +70,14 @@ type Error struct {
 	// Metadata is the ErrorInfo metadata, e.g. {"field": "query"} for
 	// INVALID_QUERY.
 	Metadata map[string]string
+
+	// cause is context.DeadlineExceeded when the call ran out of time, so
+	// errors.Is(err, context.DeadlineExceeded) holds too.
+	cause error
 }
+
+// Unwrap returns context.DeadlineExceeded for a call that timed out.
+func (e *Error) Unwrap() error { return e.cause }
 
 func (e *Error) Error() string {
 	var b strings.Builder
@@ -221,6 +228,7 @@ func (c *Client) wrapErr(err error) error {
 		e.Code = connect.CodeUnavailable.String()
 		if errors.Is(err, context.DeadlineExceeded) {
 			e.Code = connect.CodeDeadlineExceeded.String()
+			e.cause = context.DeadlineExceeded
 		}
 	}
 	if in := errorInfo(err); in != nil {
