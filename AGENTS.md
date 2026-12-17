@@ -178,8 +178,8 @@ and is Aiden's or the orchestrator's call:
 3. **Optionally, the LAN URLs** in the service's env (e.g.
    `GEO_LAN_URL=http://10.15.10.224:8098,http://10.15.10.224:8099`), passed to
    `WithLANURL`.
-4. **A tag here** (`v0.1.0`) once the API settles, so callers can pin a version instead
-   of a pseudo-version.
+4. **A tag here** (`v0.1.0` exists; the `Version` constant names the next one) so callers
+   pin a version instead of a pseudo-version. Tagging is Aiden's call.
 
 ## 9. Rules & guardrails
 

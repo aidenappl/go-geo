@@ -8,8 +8,8 @@ each service.
 go get github.com/aidenappl/go-geo
 ```
 
-There are no tags yet. Until v0.1.0 is tagged, pin the commit:
-`go get github.com/aidenappl/go-geo@main`.
+Releases are tagged (`v0.1.0`; several LAN addresses arrive in the next tag):
+`go get github.com/aidenappl/go-geo@latest`.
 
 ## Use
 
