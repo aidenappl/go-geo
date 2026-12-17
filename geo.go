@@ -1,15 +1,18 @@
 // Package geo is the Go client for Geo (geo.appleby.cloud), appleby.cloud's
 // self-hosted geocoding, autocomplete and IP-location service.
 //
-//	client, err := geo.NewFromKeyring(ctx, "trailblaze", geo.WithLANURL("http://10.15.10.x:port"))
+//	client, err := geo.NewFromKeyring(ctx, "trailblaze", geo.WithLANURLs("http://10.15.10.x:8098", "http://10.15.10.x:8099"))
 //	res, err := client.Forward(ctx, geo.ForwardRequest{Query: "Boulder, CO", Countries: []string{"US"}})
 //	place, err := res.First() // errors.Is(err, geo.ErrNotFound) when nothing matched
 //
 // It speaks geo.v1 (github.com/aidenappl/geo-proto) through connect-go. With a
 // LAN URL it calls geo-api directly with native gRPC over cleartext HTTP/2
-// (h2c, one pooled connection), and falls back to the Connect protocol over
-// HTTPS (geo-api.appleby.cloud, through Cloudflare) when the LAN address can't
-// be reached. Without one, every call goes over HTTPS.
+// (h2c, one pooled connection per address). With several, each call goes to
+// the healthy one with the fewest calls in flight (ties in turn), and an
+// address that can't be reached is skipped for 30s while the others carry the
+// load. Only when no LAN address is reachable does it fall back to the Connect
+// protocol over HTTPS (geo-api.appleby.cloud, through Cloudflare). Without
+// one, every call goes over HTTPS.
 //
 // The key (geo_sk_…) is sent only as an Authorization header. It never appears
 // in an error, a log line or the client's String().
@@ -21,6 +24,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -33,7 +37,7 @@ import (
 const DefaultBaseURL = "https://geo-api.appleby.cloud"
 
 // Version is reported in the User-Agent.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 // Defaults.
 const (
@@ -70,7 +74,7 @@ const (
 type Client struct {
 	key          string
 	baseURL      string
-	lanURL       string
+	lanURLs      []string
 	http         *http.Client
 	protocol     Protocol
 	attempts     int
@@ -78,11 +82,21 @@ type Client struct {
 	maxRetryWait time.Duration
 	language     string
 
-	web *transport // baseURL
-	lan *transport // lanURL; nil without one
-	// lanDownUntil is a unix-nano time before which the LAN is skipped.
-	lanDownUntil atomic.Int64
+	web  *transport    // baseURL
+	lans []*lanAddr    // one per LAN URL; empty without one
+	next atomic.Uint64 // rotates the tie-break among equally busy addresses
 }
+
+// lanAddr is one LAN address with its own health and load.
+type lanAddr struct {
+	url string
+	t   *transport
+	// downUntil is a unix-nano time before which the address is skipped.
+	downUntil atomic.Int64
+	inFlight  atomic.Int64
+}
+
+func (l *lanAddr) healthy(now int64) bool { return now >= l.downUntil.Load() }
 
 // transport is the generated clients for one base URL.
 type transport struct {
@@ -99,10 +113,29 @@ type Option func(*Client)
 // called with gRPC over h2c.
 func WithBaseURL(u string) Option { return func(c *Client) { c.baseURL = strings.TrimRight(u, "/") } }
 
-// WithLANURL sets geo-api's LAN address (http://host:port). Calls go there
-// first, as gRPC over h2c on one pooled HTTP/2 connection, and fall back to
-// the base URL when it can't be reached. Empty means HTTPS only.
-func WithLANURL(u string) Option { return func(c *Client) { c.lanURL = strings.TrimRight(u, "/") } }
+// WithLANURL adds a geo-api LAN address (http://host:port). Calls go to the
+// LAN first, as gRPC over h2c on one pooled HTTP/2 connection per address,
+// and fall back to the base URL only when no LAN address can be reached.
+// Empty adds nothing (HTTPS only). A comma-separated list adds each address,
+// so one env var (GEO_LAN_URL="http://a:8098,http://a:8099") can carry
+// several; repeated calls add up. See WithLANURLs.
+func WithLANURL(u string) Option { return WithLANURLs(strings.Split(u, ",")...) }
+
+// WithLANURLs adds several geo-api LAN addresses, e.g. the copies of one
+// geo-api on different ports. Each call goes to the healthy address with the
+// fewest calls in flight, taking turns among equals; one that can't be
+// reached is skipped for 30s and the call moves to the next. Duplicates and
+// empty entries are ignored.
+func WithLANURLs(urls ...string) Option {
+	return func(c *Client) {
+		for _, u := range urls {
+			u = strings.TrimRight(strings.TrimSpace(u), "/")
+			if u != "" && !slices.Contains(c.lanURLs, u) {
+				c.lanURLs = append(c.lanURLs, u)
+			}
+		}
+	}
+}
 
 // WithHTTPClient replaces the HTTP client used for the base URL (default:
 // pooled, HTTP/1.1 and HTTP/2 over TLS). The LAN client is always the
@@ -171,8 +204,11 @@ func New(key string, opts ...Option) *Client {
 		webOpts = append(webOpts, connect.WithGRPC())
 	}
 	c.web = newTransport("web", c.http, c.baseURL, webOpts...)
-	if c.lanURL != "" {
-		c.lan = newTransport("lan", pooledHTTPClient(true), c.lanURL, interceptors, connect.WithGRPC())
+	if len(c.lanURLs) > 0 {
+		h2c := pooledHTTPClient(true)
+		for _, u := range c.lanURLs {
+			c.lans = append(c.lans, &lanAddr{url: u, t: newTransport("lan", h2c, u, interceptors, connect.WithGRPC())})
+		}
 	}
 	return c
 }
@@ -204,7 +240,7 @@ func pooledHTTPClient(h2c bool) *http.Client {
 
 // String describes the client without its key, so printing one is safe.
 func (c *Client) String() string {
-	lan := c.lanURL
+	lan := strings.Join(c.lanURLs, ",")
 	if lan == "" {
 		lan = "none"
 	}
@@ -269,24 +305,83 @@ func call[Res any](ctx context.Context, c *Client, fn func(context.Context, *tra
 	return nil, c.wrapErr(last)
 }
 
-// once makes one attempt: on the LAN when it is configured and not cooling
-// down, falling straight through to the base URL when the LAN can't be
-// reached (that fallback is not counted as a retry).
+// once makes one attempt: on the least busy healthy LAN address, moving to
+// the next healthy one when an address can't be reached (it then cools down
+// for 30s), and to the base URL only when none could be. Moving on is not
+// counted as a retry.
 func once[Res any](ctx context.Context, c *Client, fn func(context.Context, *transport) (*connect.Response[Res], error)) (*connect.Response[Res], error) {
-	if c.lan != nil && time.Now().UnixNano() >= c.lanDownUntil.Load() {
-		res, err := fn(ctx, c.lan)
+	tried := make([]bool, len(c.lans))
+	for {
+		i := c.pickLAN(tried)
+		if i < 0 {
+			break
+		}
+		tried[i] = true
+		l := c.lans[i]
+		l.inFlight.Add(1)
+		res, err := fn(ctx, l.t)
+		l.inFlight.Add(-1)
 		if err == nil || !unreachable(err) || ctx.Err() != nil {
 			return res, err
 		}
-		c.lanDownUntil.Store(time.Now().Add(lanCooldown).UnixNano())
+		l.downUntil.Store(time.Now().Add(lanCooldown).UnixNano())
 	}
 	return fn(ctx, c.web)
 }
 
-// UsingLAN reports whether calls currently go to the LAN address first
-// (false without one, or for 30s after it was unreachable).
+// pickLAN is the index of the healthy, untried LAN address with the fewest
+// calls in flight, starting the scan at a rotating offset so equally busy
+// addresses take turns; -1 when there is none.
+func (c *Client) pickLAN(tried []bool) int {
+	n := len(c.lans)
+	if n == 0 {
+		return -1
+	}
+	now := time.Now().UnixNano()
+	start := int(c.next.Add(1) % uint64(n))
+	best, bestLoad := -1, int64(0)
+	for k := range n {
+		i := (start + k) % n
+		l := c.lans[i]
+		if tried[i] || !l.healthy(now) {
+			continue
+		}
+		if load := l.inFlight.Load(); best < 0 || load < bestLoad {
+			best, bestLoad = i, load
+		}
+	}
+	return best
+}
+
+// UsingLAN reports whether calls currently go to the LAN first: true while
+// at least one LAN address is healthy (false without one, or while every
+// address is in its 30s cooldown after being unreachable).
 func (c *Client) UsingLAN() bool {
-	return c.lan != nil && time.Now().UnixNano() >= c.lanDownUntil.Load()
+	now := time.Now().UnixNano()
+	for _, l := range c.lans {
+		if l.healthy(now) {
+			return true
+		}
+	}
+	return false
+}
+
+// LANStatus is one LAN address's state, for health pages and logs.
+type LANStatus struct {
+	URL      string
+	Healthy  bool  // false during the 30s after it was unreachable
+	InFlight int64 // calls on it right now
+}
+
+// LANStatus reports each LAN address's health and load, in the order they
+// were configured. Empty without a LAN URL.
+func (c *Client) LANStatus() []LANStatus {
+	now := time.Now().UnixNano()
+	out := make([]LANStatus, len(c.lans))
+	for i, l := range c.lans {
+		out[i] = LANStatus{URL: l.url, Healthy: l.healthy(now), InFlight: l.inFlight.Load()}
+	}
+	return out
 }
 
 func backoff(attempt int) time.Duration { return time.Duration(100<<attempt) * time.Millisecond }
