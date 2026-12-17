@@ -8,8 +8,8 @@ each service.
 go get github.com/aidenappl/go-geo
 ```
 
-There are no tags yet. Until v0.1.0 is tagged, pin the commit:
-`go get github.com/aidenappl/go-geo@main`.
+Releases are tagged (`v0.1.0`; several LAN addresses arrive in the next tag):
+`go get github.com/aidenappl/go-geo@latest`.
 
 ## Use
 
@@ -18,7 +18,9 @@ import "github.com/aidenappl/go-geo"
 
 // Reads TRAILBLAZE_GEO_API_KEY: the environment first, then Keyring.
 client, err := geo.NewFromKeyring(ctx, "trailblaze",
-	geo.WithLANURL(os.Getenv("GEO_LAN_URL")), // optional: h2c gRPC on the LAN
+	// optional: h2c gRPC on the LAN, one address or several
+	// (GEO_LAN_URL="http://10.15.10.224:8098,http://10.15.10.224:8099")
+	geo.WithLANURL(os.Getenv("GEO_LAN_URL")),
 )
 
 res, err := client.Forward(ctx, geo.ForwardRequest{Query: "Boulder, CO", Countries: []string{"US"}})
@@ -45,7 +47,14 @@ included.
 | Option | Default |
 |---|---|
 | `WithBaseURL(url)` | `https://geo-api.appleby.cloud` (Connect over HTTPS). |
-| `WithLANURL(url)` | None. With one, calls go there first as gRPC over h2c on one pooled HTTP/2 connection, and fall back to the base URL for 30s whenever it can't be reached. |
+| `WithLANURL(url)` | None. Adds a LAN address (or a comma-separated list); repeated calls add up. Calls go to the LAN first as gRPC over h2c, one pooled HTTP/2 connection per address. |
+| `WithLANURLs(urls...)` | None. Adds several LAN addresses, e.g. geo-api's copies on `:8098` and `:8099`. |
+
+With several LAN addresses, each call goes to the healthy one with the fewest calls in
+flight (equals take turns). An address that can't be reached is skipped for 30s and the
+same call moves to the next one; only when no LAN address answers does it fall back to
+the base URL over HTTPS. `UsingLAN()` is true while any LAN address is healthy, and
+`LANStatus()` lists each address's health and calls in flight for a health page.
 | `WithTimeout(d)` | 5s per call, retries and fallback included. An earlier context deadline wins. |
 | `WithAttempts(n)` | 3. |
 | `WithMaxRetryWait(d)` | 1s: a `RATE_LIMITED` asking for longer is returned, not waited out. |

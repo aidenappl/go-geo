@@ -70,11 +70,17 @@ go test -race ./...  # what review expects
 
 ### Transport
 
-- A LAN URL (`WithLANURL`, `http://host:port`) is tried first, as gRPC over h2c, on one
-  pooled HTTP/2 connection per client.
+- LAN URLs (`WithLANURL`, comma-separated or repeated, and `WithLANURLs`;
+  `http://host:port`) are tried first, as gRPC over h2c, sharing one pooled h2c HTTP
+  client (one HTTP/2 connection per address). Production has two: geo-api's copies on
+  `:8098` and `:8099` (APL-730, APL-751).
+- Each attempt picks the healthy LAN address with the fewest calls in flight
+  (`pickLAN`; the scan starts at a rotating offset so equals take turns). Health is per
+  address (`lanAddr.downUntil`).
 - `unreachable()` means nothing answered: a dial failure, a reset, or `unavailable`
-  without response headers. Only then does the same attempt go to the base URL, and
-  the LAN is skipped for 30s.
+  without response headers. Only then is that address skipped for 30s and the same
+  attempt moves to the next healthy LAN address; the base URL is used only when none
+  answered. Moving on is not a retry.
 - An answer from the LAN, error or not, is never re-sent over HTTPS.
 - The base URL defaults to `https://geo-api.appleby.cloud` (Connect).
 
@@ -169,10 +175,11 @@ and is Aiden's or the orchestrator's call:
 2. **An app and a secret key** for the caller in Geo. The `geo_sk_` value is stored in
    Keyring as `<APP>_GEO_API_KEY` (e.g. `TRAILBLAZE_GEO_API_KEY`) and granted to the
    service's Keyring token.
-3. **Optionally, the LAN URL** in the service's env (e.g. `GEO_LAN_URL`), passed to
+3. **Optionally, the LAN URLs** in the service's env (e.g.
+   `GEO_LAN_URL=http://10.15.10.224:8098,http://10.15.10.224:8099`), passed to
    `WithLANURL`.
-4. **A tag here** (`v0.1.0`) once the API settles, so callers can pin a version instead
-   of a pseudo-version.
+4. **A tag here** (`v0.1.0` exists; the `Version` constant names the next one) so callers
+   pin a version instead of a pseudo-version. Tagging is Aiden's call.
 
 ## 9. Rules & guardrails
 
